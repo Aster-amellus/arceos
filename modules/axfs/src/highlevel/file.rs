@@ -3,12 +3,17 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use core::{num::NonZeroUsize, ops::Range, task::Context, time::Duration};
+use core::{
+    num::NonZeroUsize,
+    ops::Range,
+    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+    task::Context,
+    time::Duration,
+};
 
 use axalloc::{UsageKind, global_allocator};
 use axfs_ng_vfs::{
-    path::Path, FileNode, Location, NodeFlags, NodePermission, NodeType, VfsError, VfsResult,
+    FileNode, Location, NodeFlags, NodePermission, NodeType, VfsError, VfsResult, path::Path,
 };
 use axhal::mem::{PhysAddr, VirtAddr, virt_to_phys};
 use axio::{Buf, BufMut, SeekFrom};
@@ -19,8 +24,9 @@ use spin::{Mutex, RwLock};
 
 mod readahead;
 
-use super::fs::FsContext;
 use readahead::RA_MAX_PAGES;
+
+use super::fs::FsContext;
 const LRU_SIZE: usize = 64;
 
 bitflags::bitflags! {
@@ -310,9 +316,9 @@ struct PendingPage {
 }
 
 impl PendingPage {
+    const ERR: u8 = 2;
     const LOADING: u8 = 0;
     const OK: u8 = 1;
-    const ERR: u8 = 2;
 
     fn new() -> Self {
         Self {
@@ -342,9 +348,9 @@ impl PendingPage {
     /// Returns `Ok(true)` if timed out.
     fn wait_timeout(&self, dur: Duration) -> VfsResult<bool> {
         if self.state.load(Ordering::Acquire) == Self::LOADING {
-            let timed_out = self.wq.wait_timeout_until(dur, || {
-                self.state.load(Ordering::Acquire) != Self::LOADING
-            });
+            let timed_out = self
+                .wq
+                .wait_timeout_until(dur, || self.state.load(Ordering::Acquire) != Self::LOADING);
             if timed_out {
                 return Ok(true);
             }
@@ -623,10 +629,11 @@ impl CachedFile {
         let start_page = (range.start / PAGE_SIZE as u64) as u32;
         let end_page = range.end.div_ceil(PAGE_SIZE as u64) as u32;
         let req_size = end_page - start_page;
+        // TODO: move this
         let skip_async_prefetch = req_size > RA_MAX_PAGES;
         let mut page_offset = (range.start % PAGE_SIZE as u64) as usize;
-
-        'outer: for pn in start_page..end_page {
+        let mut pending = None;
+        for pn in start_page..end_page {
             let page_start = pn as u64 * PAGE_SIZE as u64;
 
             use readahead::Readahead;
@@ -635,49 +642,23 @@ impl CachedFile {
             // Cache lookup path: if we hit a pending placeholder, wait for
             // the in-flight IO to complete before reading page data.
             // Use a bounded wait to avoid hanging forever under SMP contention.
-            loop {
+            {
                 let mut guard = self.shared.page_cache.lock();
-                if let Some((page, async_prefetch)) = self.find_page_from_cache(&mut guard, pn) {
-                    if let Some(pending) = page.pending().cloned() {
-                        drop(guard);
-                        self.shared
-                            .inflight_wait
-                            .fetch_add(1, Ordering::Relaxed);
-                        if pending.wait_timeout(PENDING_WAIT_TIMEOUT)? {
-                            // Timed out: fall back to direct IO for forward progress.
-                            let mut tmp = PageCache::new()?;
-                            if self.in_memory {
-                                tmp.data().fill(0);
-                            } else {
-                                file.read_at(tmp.data(), pn as u64 * PAGE_SIZE as u64)?;
-                            }
-                            read_len = write_buffer_callback(
-                                read_len,
-                                &mut tmp,
-                                page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
-                            )?;
-                            page_offset = 0;
-                            continue 'outer;
-                        }
-                        continue;
+                if let Some((page, async_readahead)) = self.find_page_from_cache(&mut guard, pn) {
+                    async_prefetch_info = async_readahead;
+                    if page.pending().is_none() {
+                        // cache hit, write back to user buffer immediately
+                        read_len = write_buffer_callback(
+                            read_len,
+                            page,
+                            page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
+                        )?;
+                    } else {
+                        pending = page.pending.clone();
                     }
-
-                    // Cache hit: write to dst immediately.
-                    read_len = write_buffer_callback(
-                        read_len,
-                        page,
-                        page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
-                    )?;
-                    if async_prefetch.is_none() {
-                        // cache hit and no async prefetch is needed, just continue
-                        page_offset = 0;
-                        continue 'outer;
-                    }
-                    async_prefetch_info = async_prefetch;
                 } else {
                     cache_miss = true;
                 }
-                break;
             }
 
             if cache_miss {
@@ -704,61 +685,36 @@ impl CachedFile {
                     // warn!("random access detacted at pn={}", pn);
                     readahead::io_submit(&self.shared, file, self.in_memory, pn, 1, u32::MAX)?;
                 };
+                let mut guard = self.shared.page_cache.lock();
+                let page = guard
+                    .get_mut(&pn)
+                    .expect("sync readahead error, this should never happened.");
+                read_len = write_buffer_callback(
+                    read_len,
+                    page,
+                    page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
+                )?;
+                page_offset = 0;
+                continue;
+            }
 
+            if pending.is_some() {
                 // Wait for the requested page to become available (may be filled by this task
                 // or another coalesced in-flight IO).
-                loop {
-                    let mut guard = self.shared.page_cache.lock();
-                    if let Some(page) = guard.get_mut(&pn) {
-                        if let Some(pending) = page.pending().cloned() {
-                            drop(guard);
-                            self.shared
-                                .inflight_wait
-                                .fetch_add(1, Ordering::Relaxed);
-                            if pending.wait_timeout(PENDING_WAIT_TIMEOUT)? {
-                                // Timed out: fall back to direct IO for forward progress.
-                                let mut tmp = PageCache::new()?;
-                                if self.in_memory {
-                                    tmp.data().fill(0);
-                                } else {
-                                    file.read_at(tmp.data(), pn as u64 * PAGE_SIZE as u64)?;
-                                }
-                                read_len = write_buffer_callback(
-                                    read_len,
-                                    &mut tmp,
-                                    page_offset..(range.end - page_start).min(PAGE_SIZE as u64)
-                                        as usize,
-                                )?;
-                                break;
-                            }
-                            continue;
-                        }
+                let pending_page = pending.clone().unwrap();
+                pending_page.wait_timeout(PENDING_WAIT_TIMEOUT)?;
+                let mut guard = self.shared.page_cache.lock();
+                let page = guard
+                    .get_mut(&pn)
+                    .expect("pending page read error, this should never happened.");
+                read_len = write_buffer_callback(
+                    read_len,
+                    page,
+                    page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
+                )?;
+            }
 
-                        read_len = write_buffer_callback(
-                            read_len,
-                            page,
-                            page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
-                        )?;
-                        break;
-                    }
-
-                    // The page is still missing after io_submit (e.g. cache is full of pending
-                    // pages under SMP contention). Fall back to direct IO without caching.
-                    drop(guard);
-                    let mut tmp = PageCache::new()?;
-                    if self.in_memory {
-                        tmp.data().fill(0);
-                    } else {
-                        file.read_at(tmp.data(), pn as u64 * PAGE_SIZE as u64)?;
-                    }
-                    read_len = write_buffer_callback(
-                        read_len,
-                        &mut tmp,
-                        page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
-                    )?;
-                    break;
-                }
-            } else {
+            if async_prefetch_info.is_some() {
                 // trigger async readahead
                 let (start_pn, size, pg_readahead_offset) = async_prefetch_info.unwrap();
                 let shared = self.shared.clone();
@@ -792,6 +748,7 @@ impl CachedFile {
             }
             page_offset = 0;
         }
+
         self.ra_state.lock().update_history(end_page - 1);
         Ok(read_len)
     }
