@@ -168,11 +168,6 @@ impl Readahead for CachedFile {
         pn: u32,
     ) -> Option<(&'a mut PageCache, Option<(u32, u32, u32)>)> {
         caches.get_mut(&pn).map(|cache| {
-            // If this is a pending placeholder, the caller must wait for completion
-            // before reading page data. Do not touch pg_readahead yet.
-            if cache.pending().is_some() {
-                return (cache, None);
-            }
             // cache hit
             let mut new_pg_pn = None;
             if cache.pg_readahead {
@@ -214,6 +209,28 @@ pub fn io_submit(
     let mut owned: Vec<(u32, Arc<PendingPage>)> = Vec::new();
     {
         let mut caches = cache_shared.page_cache.lock();
+        if in_memory {
+            // In-memory file: populate cache with zeros, no device IO.
+            for pn in start_pn..(start_pn + size) {
+                if caches.len() == caches.cap().get()
+                    && let Some(evict_page) = caches.get_mut(&pn)
+                {
+                    if async_pg_pn == pn {
+                        evict_page.pg_readahead = true;
+                    }
+                    evict_page.data().fill(0);
+                } else {
+                    let mut page = PageCache::new()?;
+                    if async_pg_pn == pn {
+                        page.pg_readahead = true;
+                    }
+                    page.data().fill(0);
+                    caches.put(pn, page);
+                }
+            }
+            return Ok(());
+        }
+
         for pn in start_pn..(start_pn + size) {
             if let Some(existing) = caches.get_mut(&pn) {
                 if existing.pending().is_some() {
@@ -224,35 +241,23 @@ pub fn io_submit(
                 continue;
             }
 
-            if caches.len() == caches.cap().get() {
+            if caches.len() == caches.cap().get()
+                && let Some((evict_pn, mut evict_page)) = caches.pop_lru()
+                && evict_page.pending().is_none()
+            {
                 // Cache is full: evict a non-pending page. Pending pages must not be evicted,
                 // otherwise waiters may observe missing pages / incorrect data.
-                let mut evict_target: Option<(u32, PageCache)> = None;
-                let attempts = caches.len().max(1);
-                for _ in 0..attempts {
-                    if let Some((evict_pn, evicted_page)) = caches.pop_lru() {
-                        if evicted_page.pending().is_some() {
-                            // Push it back as MRU and try another victim.
-                            caches.put(evict_pn, evicted_page);
-                            continue;
-                        }
-                        evict_target = Some((evict_pn, evicted_page));
-                    }
-                    break;
-                }
-
-                if let Some((evict_pn, mut evicted_page)) = evict_target {
-                    let _ = cache_shared.evict_cache(file, evict_pn, &mut evicted_page);
-                } else {
-                    // All pages are pending (or no victim found). Can't insert more pages now.
-                    // Let callers fall back to direct IO for this pn.
-                    continue;
-                }
+                drop(caches);
+                let _ = cache_shared.evict_cache(file, evict_pn, &mut evict_page);
+                caches = cache_shared.page_cache.lock();
             }
 
             let pending = cache_shared.alloc_pending();
             let mut page = PageCache::new()?;
             page.set_pending(pending.clone());
+            if async_pg_pn == pn {
+                page.pg_readahead = true;
+            }
             caches.put(pn, page);
             cache_shared
                 .inflight_new
@@ -265,22 +270,21 @@ pub fn io_submit(
         return Ok(());
     }
 
-    // In-memory file: populate cache with zeros, no device IO.
-    if in_memory {
-        let mut caches = cache_shared.page_cache.lock();
-        for (pn, pending) in owned {
-            if let Some(page) = caches.get_mut(&pn) {
-                if pn == async_pg_pn {
-                    page.pg_readahead = true;
-                }
-                page.data().fill(0);
-                page.clear_pending();
-            }
-            pending.complete_ok();
-            cache_shared.recycle_pending(pending);
-        }
-        return Ok(());
-    }
+    // if in_memory {
+    //     let mut caches = cache_shared.page_cache.lock();
+    //     for (pn, pending) in owned {
+    //         if let Some(page) = caches.get_mut(&pn) {
+    //             if pn == async_pg_pn {
+    //                 page.pg_readahead = true;
+    //             }
+    //             page.data().fill(0);
+    //             page.clear_pending();
+    //         }
+    //         pending.complete_ok();
+    //         cache_shared.recycle_pending(pending);
+    //     }
+    //     return Ok(());
+    // }
 
     let first_pn = owned.first().unwrap().0;
     let last_pn = owned.last().unwrap().0;
@@ -296,9 +300,6 @@ pub fn io_submit(
                 continue;
             };
 
-            if pn == async_pg_pn {
-                page.pg_readahead = true;
-            }
             let offset = (pn - first_pn) as usize * PAGE_SIZE;
             page.data()
                 .copy_from_slice(&bounce_buffer[offset..offset + PAGE_SIZE]);
