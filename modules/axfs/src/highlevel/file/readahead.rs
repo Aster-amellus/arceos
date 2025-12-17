@@ -238,6 +238,9 @@ pub fn io_submit(
                         .inflight_hit
                         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 }
+                if pn == async_pg_pn {
+                    existing.pg_readahead = true;
+                }
                 continue;
             }
 

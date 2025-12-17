@@ -632,11 +632,11 @@ impl CachedFile {
         // TODO: move this
         let skip_async_prefetch = req_size > RA_MAX_PAGES;
         let mut page_offset = (range.start % PAGE_SIZE as u64) as usize;
-        let mut pending = None;
         for pn in start_page..end_page {
             let page_start = pn as u64 * PAGE_SIZE as u64;
 
             use readahead::Readahead;
+            let mut pending = None;
             let mut async_prefetch_info = None;
             let mut cache_miss = false;
             // Cache lookup path: if we hit a pending placeholder, wait for
@@ -653,6 +653,7 @@ impl CachedFile {
                             page,
                             page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
                         )?;
+						error!("cache hit at pn={pn}");
                     } else {
                         pending = page.pending.clone();
                     }
@@ -668,10 +669,10 @@ impl CachedFile {
                     .update_window_on_cache_miss(pn, req_size)
                 {
                     // readahead should be triggered
-                    // warn!(
-                    //     "cache miss, sync prefetch pn={} size={} pg_flag={}",
-                    //     start_pn, size, pg_readahead
-                    // );
+                    warn!(
+                        "cache miss, sync prefetch pn={} size={} pg_flag={}",
+                        start_pn, size, pg_readahead
+                    );
                     readahead::io_submit(
                         &self.shared,
                         file,
@@ -681,8 +682,7 @@ impl CachedFile {
                         pg_readahead,
                     )?;
                 } else {
-                    // TODO: holding lock relatively shorter
-                    // warn!("random access detacted at pn={}", pn);
+                    warn!("random access detacted at pn={}", pn);
                     readahead::io_submit(&self.shared, file, self.in_memory, pn, 1, u32::MAX)?;
                 };
                 let mut guard = self.shared.page_cache.lock();
@@ -701,7 +701,7 @@ impl CachedFile {
             if pending.is_some() {
                 // Wait for the requested page to become available (may be filled by this task
                 // or another coalesced in-flight IO).
-                let pending_page = pending.clone().unwrap();
+                let pending_page = pending.unwrap();
                 pending_page.wait_timeout(PENDING_WAIT_TIMEOUT)?;
                 let mut guard = self.shared.page_cache.lock();
                 let page = guard
@@ -714,7 +714,7 @@ impl CachedFile {
                 )?;
             }
 
-            if async_prefetch_info.is_some() {
+            if async_prefetch_info.is_some() && !skip_async_prefetch {
                 // trigger async readahead
                 let (start_pn, size, pg_readahead_offset) = async_prefetch_info.unwrap();
                 let shared = self.shared.clone();
@@ -726,25 +726,23 @@ impl CachedFile {
                 // io_submit window is misculculated causing too many small
                 // io_submit calls?
 
-                if !skip_async_prefetch {
-                    axtask::spawn(move || {
-                        // error!(
-                        //     "async prefetch launched, pn={} size={} pg_flag={}",
-                        //     start_pn, size, pg_readahead_offset
-                        // );
-                        let _ = readahead::async_prefetch(
-                            shared,
-                            file,
-                            in_memory,
-                            start_pn,
-                            size,
-                            pg_readahead_offset,
-                        );
-                    });
-                    // On single-core / cooperative scheduling, this prevents the background
-                    // prefetch task from being starved (and leaving inflight pages pending).
-                    axtask::yield_now();
-                }
+                axtask::spawn(move || {
+                    error!(
+                        "async prefetch launched, pn={} size={} pg_flag={}",
+                        start_pn, size, pg_readahead_offset
+                    );
+                    let _ = readahead::async_prefetch(
+                        shared,
+                        file,
+                        in_memory,
+                        start_pn,
+                        size,
+                        pg_readahead_offset,
+                    );
+                });
+                // On single-core / cooperative scheduling, this prevents the background
+                // prefetch task from being starved (and leaving inflight pages pending).
+                axtask::yield_now();
             }
             page_offset = 0;
         }
