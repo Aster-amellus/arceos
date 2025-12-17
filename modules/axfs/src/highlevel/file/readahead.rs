@@ -231,6 +231,7 @@ pub fn io_submit(
             return Ok(());
         }
 
+        // insert pending pages into lruCache
         for pn in start_pn..(start_pn + size) {
             if let Some(existing) = caches.get_mut(&pn) {
                 if existing.pending().is_some() {
@@ -251,7 +252,7 @@ pub fn io_submit(
                 // Cache is full: evict a non-pending page. Pending pages must not be evicted,
                 // otherwise waiters may observe missing pages / incorrect data.
                 drop(caches);
-                let _ = cache_shared.evict_cache(file, evict_pn, &mut evict_page);
+                cache_shared.evict_cache(file, evict_pn, &mut evict_page)?;
                 caches = cache_shared.page_cache.lock();
             }
 
@@ -273,22 +274,6 @@ pub fn io_submit(
         return Ok(());
     }
 
-    // if in_memory {
-    //     let mut caches = cache_shared.page_cache.lock();
-    //     for (pn, pending) in owned {
-    //         if let Some(page) = caches.get_mut(&pn) {
-    //             if pn == async_pg_pn {
-    //                 page.pg_readahead = true;
-    //             }
-    //             page.data().fill(0);
-    //             page.clear_pending();
-    //         }
-    //         pending.complete_ok();
-    //         cache_shared.recycle_pending(pending);
-    //     }
-    //     return Ok(());
-    // }
-
     let first_pn = owned.first().unwrap().0;
     let last_pn = owned.last().unwrap().0;
     let span_pages = (last_pn - first_pn + 1) as usize;
@@ -299,14 +284,30 @@ pub fn io_submit(
 
         let mut caches = cache_shared.page_cache.lock();
         for &(pn, _) in &owned {
-            let Some(page) = caches.get_mut(&pn) else {
-                continue;
-            };
-
             let offset = (pn - first_pn) as usize * PAGE_SIZE;
-            page.data()
-                .copy_from_slice(&bounce_buffer[offset..offset + PAGE_SIZE]);
-            page.clear_pending();
+
+            if let Some(page) = caches.get_mut(&pn) {
+                // Pending page is found in the lruCache, which is the most case
+                page.clear_pending();
+                page.data()
+                    .copy_from_slice(&bounce_buffer[offset..offset + PAGE_SIZE]);
+            } else {
+                // pending page had been evicted perhaps
+                let mut page = PageCache::new()?;
+                if pn == async_pg_pn {
+                    page.pg_readahead = true;
+                }
+                page.data()
+                    .copy_from_slice(&bounce_buffer[offset..offset + PAGE_SIZE]);
+                if caches.len() == caches.cap().get()
+                    && let Some((evict_pn, mut evict_page)) = caches.pop_lru()
+                {
+                    drop(caches);
+                    cache_shared.evict_cache(file, evict_pn, &mut evict_page)?;
+                    caches = cache_shared.page_cache.lock();
+                }
+                caches.put(pn, page);
+            };
         }
         Ok(())
     };

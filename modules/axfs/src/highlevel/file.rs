@@ -629,7 +629,6 @@ impl CachedFile {
         let start_page = (range.start / PAGE_SIZE as u64) as u32;
         let end_page = range.end.div_ceil(PAGE_SIZE as u64) as u32;
         let req_size = end_page - start_page;
-        // TODO: move this
         let skip_async_prefetch = req_size > RA_MAX_PAGES;
         let mut page_offset = (range.start % PAGE_SIZE as u64) as usize;
         for pn in start_page..end_page {
@@ -653,8 +652,9 @@ impl CachedFile {
                             page,
                             page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
                         )?;
-						error!("cache hit at pn={pn}");
+						// error!("cache hit at pn={pn}");
                     } else {
+                        error!("meets pending page");
                         pending = page.pending.clone();
                     }
                 } else {
@@ -669,10 +669,10 @@ impl CachedFile {
                     .update_window_on_cache_miss(pn, req_size)
                 {
                     // readahead should be triggered
-                    warn!(
-                        "cache miss, sync prefetch pn={} size={} pg_flag={}",
-                        start_pn, size, pg_readahead
-                    );
+                    // warn!(
+                    //     "cache miss, sync prefetch pn={} size={} pg_flag={}",
+                    //     start_pn, size, pg_readahead
+                    // );
                     readahead::io_submit(
                         &self.shared,
                         file,
@@ -682,7 +682,7 @@ impl CachedFile {
                         pg_readahead,
                     )?;
                 } else {
-                    warn!("random access detacted at pn={}", pn);
+                    // warn!("random access detacted at pn={}", pn);
                     readahead::io_submit(&self.shared, file, self.in_memory, pn, 1, u32::MAX)?;
                 };
                 let mut guard = self.shared.page_cache.lock();
