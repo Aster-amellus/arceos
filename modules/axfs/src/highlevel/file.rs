@@ -27,7 +27,7 @@ mod readahead;
 use readahead::RA_MAX_PAGES;
 
 use super::fs::FsContext;
-const LRU_SIZE: usize = 64;
+const LRU_SIZE: usize = 96;
 
 bitflags::bitflags! {
     #[derive(Debug, Clone, Copy)]
@@ -629,7 +629,6 @@ impl CachedFile {
         let start_page = (range.start / PAGE_SIZE as u64) as u32;
         let end_page = range.end.div_ceil(PAGE_SIZE as u64) as u32;
         let req_size = end_page - start_page;
-        let skip_async_prefetch = req_size > RA_MAX_PAGES;
         let mut page_offset = (range.start % PAGE_SIZE as u64) as usize;
         for pn in start_page..end_page {
             let page_start = pn as u64 * PAGE_SIZE as u64;
@@ -652,9 +651,8 @@ impl CachedFile {
                             page,
                             page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
                         )?;
-						// error!("cache hit at pn={pn}");
+                        // error!("cache hit at pn={pn}");
                     } else {
-                        error!("meets pending page");
                         pending = page.pending.clone();
                     }
                 } else {
@@ -699,6 +697,7 @@ impl CachedFile {
             }
 
             if pending.is_some() {
+                error!("meets pending page");
                 // Wait for the requested page to become available (may be filled by this task
                 // or another coalesced in-flight IO).
                 let pending_page = pending.unwrap();
@@ -714,7 +713,7 @@ impl CachedFile {
                 )?;
             }
 
-            if async_prefetch_info.is_some() && !skip_async_prefetch {
+            if async_prefetch_info.is_some() {
                 // trigger async readahead
                 let (start_pn, size, pg_readahead_offset) = async_prefetch_info.unwrap();
                 let shared = self.shared.clone();
@@ -727,10 +726,10 @@ impl CachedFile {
                 // io_submit calls?
 
                 axtask::spawn(move || {
-                    error!(
-                        "async prefetch launched, pn={} size={} pg_flag={}",
-                        start_pn, size, pg_readahead_offset
-                    );
+                    // error!(
+                    //     "async prefetch launched, pn={} size={} pg_flag={}",
+                    //     start_pn, size, pg_readahead_offset
+                    // );
                     let _ = readahead::async_prefetch(
                         shared,
                         file,

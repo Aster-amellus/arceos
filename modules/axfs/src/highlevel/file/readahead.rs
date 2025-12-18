@@ -212,21 +212,18 @@ pub fn io_submit(
         if in_memory {
             // In-memory file: populate cache with zeros, no device IO.
             for pn in start_pn..(start_pn + size) {
-                if caches.len() == caches.cap().get()
-                    && let Some(evict_page) = caches.get_mut(&pn)
-                {
-                    if async_pg_pn == pn {
-                        evict_page.pg_readahead = true;
-                    }
-                    evict_page.data().fill(0);
-                } else {
-                    let mut page = PageCache::new()?;
-                    if async_pg_pn == pn {
+                if let Some(page) = caches.get_mut(&pn) {
+                    if pn == async_pg_pn {
                         page.pg_readahead = true;
                     }
-                    page.data().fill(0);
-                    caches.put(pn, page);
+                    continue;
                 }
+                let mut page = PageCache::new()?;
+                if pn == async_pg_pn {
+                    page.pg_readahead = true;
+                }
+                page.data().fill(0);
+                caches.put(pn, page);
             }
             return Ok(());
         }
