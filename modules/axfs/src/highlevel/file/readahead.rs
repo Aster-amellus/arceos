@@ -259,7 +259,7 @@ pub fn io_submit(
             }
 
             let pending = cache_shared.alloc_pending();
-            let mut page = PageCache::new_pending()?;
+            let mut page = PageCache::new_pending(pending.clone())?;
             if async_pg_pn == pn {
                 page.pg_readahead = true;
             }
@@ -289,10 +289,11 @@ pub fn io_submit(
 
             if let Some(page) = caches.get_mut(&pn) {
                 // Pending page is found in the lruCache, which is the most case
+                // page.pending.reset_ok();
                 page.data()
                     .copy_from_slice(&bounce_buffer[offset..offset + PAGE_SIZE]);
             } else {
-                warn!("Pending page not found in cache during readahead fill, ");
+                warn!("Pending page not found in cache during readahead.");
                 // pending page had been evicted perhaps
                 let mut page = PageCache::new()?;
                 if pn == async_pg_pn {

@@ -344,6 +344,10 @@ impl PendingPage {
         self.state.store(Self::LOADING, Ordering::Release);
     }
 
+    fn reset_ok(&self) {
+        self.state.store(Self::OK, Ordering::Release);
+    }
+
     fn complete_ok(&self) {
         self.state.store(Self::OK, Ordering::Release);
         self.wq.notify_all(false);
@@ -406,7 +410,7 @@ impl PageCache {
         })
     }
 
-    fn new_pending() -> VfsResult<Self> {
+    fn new_pending(pending: Arc<PendingPage>) -> VfsResult<Self> {
         let addr = global_allocator()
             .alloc_pages(1, PAGE_SIZE, UsageKind::PageCache)
             .inspect_err(|err| {
@@ -416,7 +420,7 @@ impl PageCache {
             addr: addr.into(),
             dirty: false,
             pg_readahead: false,
-            pending: Arc::new(PendingPage::new_loading()),
+            pending,
         })
     }
 
@@ -658,7 +662,7 @@ impl CachedFile {
                             page,
                             page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
                         )?;
-                        error!("cache hit at pn={pn}");
+                        // error!("cache hit at pn={pn}");
                     } else {
                         pending = Some(page.pending.clone());
                     }
@@ -674,10 +678,10 @@ impl CachedFile {
                     .update_window_on_cache_miss(pn, req_size)
                 {
                     // readahead should be triggered
-                    warn!(
-                        "cache miss, sync prefetch pn={} size={} pg_flag={}",
-                        start_pn, size, pg_readahead
-                    );
+                    // warn!(
+                    //     "cache miss, sync prefetch pn={} size={} pg_flag={}",
+                    //     start_pn, size, pg_readahead
+                    // );
                     readahead::io_submit(
                         &self.shared,
                         file,
@@ -687,7 +691,7 @@ impl CachedFile {
                         pg_readahead,
                     )?;
                 } else {
-                    warn!("random access detacted at pn={}", pn);
+                    // warn!("random access detacted at pn={}", pn);
                     readahead::io_submit(&self.shared, file, self.in_memory, pn, 1, u32::MAX)?;
                 };
                 let mut guard = self.shared.page_cache.lock();
@@ -704,7 +708,7 @@ impl CachedFile {
             }
 
             if pending.is_some() {
-                error!("meets pending page at pn={pn}");
+                // error!("meets pending page at pn={pn}");
                 // Wait for the requested page to become available (may be filled by this task
                 // or another coalesced in-flight IO).
                 let pending_page = pending.unwrap();
