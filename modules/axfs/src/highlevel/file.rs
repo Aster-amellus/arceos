@@ -320,13 +320,25 @@ impl PendingPage {
     const LOADING: u8 = 0;
     const OK: u8 = 1;
 
-    fn new() -> Self {
+    fn is_loading(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::LOADING
+    }
+
+    fn new_loading() -> Self {
         Self {
             state: AtomicU8::new(Self::LOADING),
             wq: axtask::WaitQueue::new(),
         }
     }
 
+    fn new_ok() -> Self {
+        Self {
+            state: AtomicU8::new(Self::OK),
+            wq: axtask::WaitQueue::new(),
+        }
+    }
+
+    /// reset to loading state
     #[inline]
     fn reset(&self) {
         self.state.store(Self::LOADING, Ordering::Release);
@@ -346,14 +358,10 @@ impl PendingPage {
     /// Wait until the page is ready, but don't block forever.
     ///
     /// Returns `Ok(true)` if timed out.
-    fn wait_timeout(&self, dur: Duration) -> VfsResult<bool> {
+    fn wait(&self) -> VfsResult<bool> {
         if self.state.load(Ordering::Acquire) == Self::LOADING {
-            let timed_out = self
-                .wq
-                .wait_timeout_until(dur, || self.state.load(Ordering::Acquire) != Self::LOADING);
-            if timed_out {
-                return Ok(true);
-            }
+            self.wq
+                .wait_until(|| self.state.load(Ordering::Acquire) != Self::LOADING);
         }
         match self.state.load(Ordering::Acquire) {
             Self::OK => Ok(false),
@@ -363,25 +371,25 @@ impl PendingPage {
     }
 }
 
-const PENDING_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
+// const PENDING_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub struct PageCache {
     addr: VirtAddr,
     dirty: bool,
     pg_readahead: bool,
-    pending: Option<Arc<PendingPage>>,
+    pending: Arc<PendingPage>,
 }
 
-impl core::fmt::Debug for PageCache {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PageCache")
-            .field("addr", &self.addr)
-            .field("dirty", &self.dirty)
-            .field("pg_readahead", &self.pg_readahead)
-            .field("pending", &self.pending.is_some())
-            .finish()
-    }
-}
+// impl core::fmt::Debug for PageCache {
+//     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+//         f.debug_struct("PageCache")
+//             .field("addr", &self.addr)
+//             .field("dirty", &self.dirty)
+//             .field("pg_readahead", &self.pg_readahead)
+//             .field("pending", &self.pending)
+//             .finish()
+//     }
+// }
 
 impl PageCache {
     fn new() -> VfsResult<Self> {
@@ -394,23 +402,22 @@ impl PageCache {
             addr: addr.into(),
             dirty: false,
             pg_readahead: false,
-            pending: None,
+            pending: Arc::new(PendingPage::new_ok()),
         })
     }
 
-    #[inline]
-    fn set_pending(&mut self, pending: Arc<PendingPage>) {
-        self.pending = Some(pending);
-    }
-
-    #[inline]
-    fn clear_pending(&mut self) {
-        self.pending = None;
-    }
-
-    #[inline]
-    fn pending(&self) -> Option<&Arc<PendingPage>> {
-        self.pending.as_ref()
+    fn new_pending() -> VfsResult<Self> {
+        let addr = global_allocator()
+            .alloc_pages(1, PAGE_SIZE, UsageKind::PageCache)
+            .inspect_err(|err| {
+                warn!("Failed to allocate page cache: {:?}", err);
+            })?;
+        Ok(Self {
+            addr: addr.into(),
+            dirty: false,
+            pg_readahead: false,
+            pending: Arc::new(PendingPage::new_loading()),
+        })
     }
 
     pub fn paddr(&self) -> PhysAddr {
@@ -495,7 +502,7 @@ impl CachedFileShared {
             pending.reset();
             pending
         } else {
-            Arc::new(PendingPage::new())
+            Arc::new(PendingPage::new_loading())
         }
     }
 
@@ -644,16 +651,16 @@ impl CachedFile {
                 let mut guard = self.shared.page_cache.lock();
                 if let Some((page, async_readahead)) = self.find_page_from_cache(&mut guard, pn) {
                     async_prefetch_info = async_readahead;
-                    if page.pending().is_none() {
+                    if !page.pending.is_loading() {
                         // cache hit, write back to user buffer immediately
                         read_len = write_buffer_callback(
                             read_len,
                             page,
                             page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
                         )?;
-                        // error!("cache hit at pn={pn}");
+                        error!("cache hit at pn={pn}");
                     } else {
-                        pending = page.pending.clone();
+                        pending = Some(page.pending.clone());
                     }
                 } else {
                     cache_miss = true;
@@ -667,10 +674,10 @@ impl CachedFile {
                     .update_window_on_cache_miss(pn, req_size)
                 {
                     // readahead should be triggered
-                    // warn!(
-                    //     "cache miss, sync prefetch pn={} size={} pg_flag={}",
-                    //     start_pn, size, pg_readahead
-                    // );
+                    warn!(
+                        "cache miss, sync prefetch pn={} size={} pg_flag={}",
+                        start_pn, size, pg_readahead
+                    );
                     readahead::io_submit(
                         &self.shared,
                         file,
@@ -680,7 +687,7 @@ impl CachedFile {
                         pg_readahead,
                     )?;
                 } else {
-                    // warn!("random access detacted at pn={}", pn);
+                    warn!("random access detacted at pn={}", pn);
                     readahead::io_submit(&self.shared, file, self.in_memory, pn, 1, u32::MAX)?;
                 };
                 let mut guard = self.shared.page_cache.lock();
@@ -697,11 +704,11 @@ impl CachedFile {
             }
 
             if pending.is_some() {
-                error!("meets pending page");
+                error!("meets pending page at pn={pn}");
                 // Wait for the requested page to become available (may be filled by this task
                 // or another coalesced in-flight IO).
                 let pending_page = pending.unwrap();
-                pending_page.wait_timeout(PENDING_WAIT_TIMEOUT)?;
+                pending_page.wait()?;
                 let mut guard = self.shared.page_cache.lock();
                 let page = guard
                     .get_mut(&pn)

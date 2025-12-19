@@ -231,7 +231,7 @@ pub fn io_submit(
         // insert pending pages into lruCache
         for pn in start_pn..(start_pn + size) {
             if let Some(existing) = caches.get_mut(&pn) {
-                if existing.pending().is_some() {
+                if existing.pending.is_loading() {
                     cache_shared
                         .inflight_hit
                         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -244,8 +244,13 @@ pub fn io_submit(
 
             if caches.len() == caches.cap().get()
                 && let Some((evict_pn, mut evict_page)) = caches.pop_lru()
-                && evict_page.pending().is_none()
             {
+                if evict_page.pending.is_loading() {
+                    warn!(
+                        "Readahead eviction encountered pending page at pn={evict_pn}, skipping \
+                         eviction, and this should never happened in pure sequential readahead."
+                    );
+                }
                 // Cache is full: evict a non-pending page. Pending pages must not be evicted,
                 // otherwise waiters may observe missing pages / incorrect data.
                 drop(caches);
@@ -254,8 +259,7 @@ pub fn io_submit(
             }
 
             let pending = cache_shared.alloc_pending();
-            let mut page = PageCache::new()?;
-            page.set_pending(pending.clone());
+            let mut page = PageCache::new_pending()?;
             if async_pg_pn == pn {
                 page.pg_readahead = true;
             }
@@ -285,10 +289,10 @@ pub fn io_submit(
 
             if let Some(page) = caches.get_mut(&pn) {
                 // Pending page is found in the lruCache, which is the most case
-                page.clear_pending();
                 page.data()
                     .copy_from_slice(&bounce_buffer[offset..offset + PAGE_SIZE]);
             } else {
+                warn!("Pending page not found in cache during readahead fill, ");
                 // pending page had been evicted perhaps
                 let mut page = PageCache::new()?;
                 if pn == async_pg_pn {
