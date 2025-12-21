@@ -246,7 +246,7 @@ pub fn io_submit(
             if caches.len() == caches.cap().get()
                 && let Some((evict_pn, mut evict_page)) = caches.pop_lru()
             {
-                if evict_page.pending.is_loading() {
+                if evict_page.pending.is_some() {
                     warn!(
                         "Readahead eviction encountered pending page at pn={evict_pn}, skipping \
                          eviction, and this should never happened in pure sequential readahead."
@@ -290,6 +290,7 @@ pub fn io_submit(
             if let Some(page) = caches.get_mut(&pn) {
                 // Pending page is found in the lruCache, which is the most case
                 // page.pending.reset_ok();
+                page.pending = None;
                 page.data()
                     .copy_from_slice(&bounce_buffer[offset..offset + PAGE_SIZE]);
             } else {
@@ -304,9 +305,9 @@ pub fn io_submit(
                 if caches.len() == caches.cap().get()
                     && let Some((evict_pn, mut evict_page)) = caches.pop_lru()
                 {
-                    drop(caches);
+                    // drop(caches);
                     cache_shared.evict_cache(file, evict_pn, &mut evict_page)?;
-                    caches = cache_shared.page_cache.lock();
+                    // caches = cache_shared.page_cache.lock();
                 }
                 caches.put(pn, page);
             };

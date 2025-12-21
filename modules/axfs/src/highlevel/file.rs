@@ -6,7 +6,7 @@ use alloc::{
 use core::{
     num::NonZeroUsize,
     ops::Range,
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
     task::Context,
 };
 
@@ -311,37 +311,17 @@ impl Default for OpenOptions {
 const PAGE_SIZE: usize = 4096;
 
 struct PendingPage {
-    loading: AtomicBool,
     wq: axtask::WaitQueue,
 }
 
 impl PendingPage {
-    fn is_loading(&self) -> bool {
-        self.loading.load(Ordering::Acquire)
-    }
-
-    fn new_loading() -> Self {
+    fn new() -> Self {
         Self {
-            loading: AtomicBool::new(true),
             wq: axtask::WaitQueue::new(),
         }
-    }
-
-    fn new_ok() -> Self {
-        Self {
-            loading: AtomicBool::new(false),
-            wq: axtask::WaitQueue::new(),
-        }
-    }
-
-    /// reset to loading state
-    #[inline]
-    fn to_loading(&self) {
-        self.loading.store(true, Ordering::Release);
     }
 
     fn complete_ok(&self) {
-        self.loading.store(false, Ordering::Release);
         self.wq.notify_all(false);
     }
 
@@ -349,7 +329,8 @@ impl PendingPage {
     ///
     /// Returns `Ok(true)` if timed out.
     fn wait(&self) {
-        self.wq.wait_until(|| !self.is_loading());
+        // self.wq.wait_until(|| !self.is_loading());
+        self.wq.wait();
     }
 }
 
@@ -359,7 +340,7 @@ pub struct PageCache {
     addr: VirtAddr,
     dirty: bool,
     pg_readahead: bool,
-    pending: Arc<PendingPage>,
+    pending: Option<Arc<PendingPage>>,
 }
 
 impl PageCache {
@@ -373,7 +354,7 @@ impl PageCache {
             addr: addr.into(),
             dirty: false,
             pg_readahead: false,
-            pending: Arc::new(PendingPage::new_ok()),
+            pending: None,
         })
     }
 
@@ -387,7 +368,7 @@ impl PageCache {
             addr: addr.into(),
             dirty: false,
             pg_readahead: false,
-            pending,
+            pending: Some(pending),
         })
     }
 
@@ -466,7 +447,7 @@ impl CachedFileShared {
         {
             pending_page
         } else {
-            Arc::new(PendingPage::new_loading())
+            Arc::new(PendingPage::new())
         }
     }
 
@@ -474,7 +455,6 @@ impl CachedFileShared {
     fn recycle_pending(&self, pending: Arc<PendingPage>) {
         // Only recycle when there are no external references.
         if Arc::strong_count(&pending) == 1 {
-            pending.to_loading();
             self.pending_pool.lock().push(pending);
         }
     }
@@ -615,7 +595,7 @@ impl CachedFile {
                 let mut guard = self.shared.page_cache.lock();
                 if let Some((page, async_readahead)) = self.find_page_from_cache(&mut guard, pn) {
                     async_prefetch_info = async_readahead;
-                    if !page.pending.is_loading() {
+                    if page.pending.is_none() {
                         // cache hit, write back to user buffer immediately
                         read_len = write_buffer_callback(
                             read_len,
@@ -624,7 +604,7 @@ impl CachedFile {
                         )?;
                         // error!("cache hit at pn={pn}");
                     } else {
-                        pending = Some(page.pending.clone());
+                        pending = page.pending.clone();
                     }
                 } else {
                     cache_miss = true;
