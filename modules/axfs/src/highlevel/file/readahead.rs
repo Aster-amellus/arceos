@@ -231,11 +231,12 @@ pub fn io_submit(
         // insert pending pages into lruCache
         for pn in start_pn..(start_pn + size) {
             if let Some(existing) = caches.get_mut(&pn) {
-                if existing.pending.is_loading() {
-                    cache_shared
-                        .inflight_hit
-                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                }
+                // if existing.pending.is_loading() {
+                //     warn!(
+                //         "Readahead found existing pending page at pn={pn}, skipping duplicate \
+                //          readahead submission.",
+                //     );
+                // }
                 if pn == async_pg_pn {
                     existing.pg_readahead = true;
                 }
@@ -265,9 +266,6 @@ pub fn io_submit(
                 page.pg_readahead = true;
             }
             caches.put(pn, page);
-            cache_shared
-                .inflight_new
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             owned.push((pn, pending));
         }
     }

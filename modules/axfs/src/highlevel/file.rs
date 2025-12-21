@@ -6,7 +6,7 @@ use alloc::{
 use core::{
     num::NonZeroUsize,
     ops::Range,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
     task::Context,
 };
 
@@ -311,37 +311,37 @@ impl Default for OpenOptions {
 const PAGE_SIZE: usize = 4096;
 
 struct PendingPage {
-    state: AtomicBool,
+    loading: AtomicBool,
     wq: axtask::WaitQueue,
 }
 
 impl PendingPage {
     fn is_loading(&self) -> bool {
-        self.state.load(Ordering::Acquire)
+        self.loading.load(Ordering::Acquire)
     }
 
     fn new_loading() -> Self {
         Self {
-            state: AtomicBool::new(true),
+            loading: AtomicBool::new(true),
             wq: axtask::WaitQueue::new(),
         }
     }
 
     fn new_ok() -> Self {
         Self {
-            state: AtomicBool::new(false),
+            loading: AtomicBool::new(false),
             wq: axtask::WaitQueue::new(),
         }
     }
 
     /// reset to loading state
     #[inline]
-    fn reset(&self) {
-        self.state.store(true, Ordering::Release);
+    fn to_loading(&self) {
+        self.loading.store(true, Ordering::Release);
     }
 
     fn complete_ok(&self) {
-        self.state.store(false, Ordering::Release);
+        self.loading.store(false, Ordering::Release);
         self.wq.notify_all(false);
     }
 
@@ -361,17 +361,6 @@ pub struct PageCache {
     pg_readahead: bool,
     pending: Arc<PendingPage>,
 }
-
-// impl core::fmt::Debug for PageCache {
-//     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-//         f.debug_struct("PageCache")
-//             .field("addr", &self.addr)
-//             .field("dirty", &self.dirty)
-//             .field("pg_readahead", &self.pg_readahead)
-//             .field("pending", &self.pending)
-//             .finish()
-//     }
-// }
 
 impl PageCache {
     fn new() -> VfsResult<Self> {
@@ -435,9 +424,7 @@ struct CachedFileShared {
     page_cache: Mutex<LruCache<u32, PageCache>>,
     bounce_buffer: Mutex<Vec<u8>>,
     pending_pool: Mutex<Vec<Arc<PendingPage>>>,
-    inflight_new: AtomicU64,
-    inflight_hit: AtomicU64,
-    inflight_wait: AtomicU64,
+
     evict_listeners: Mutex<LinkedList<EvictListenerAdapter>>,
 }
 
@@ -453,9 +440,6 @@ impl CachedFileShared {
                 Mutex::new(buffer)
             },
             pending_pool: Mutex::new(Vec::new()),
-            inflight_new: AtomicU64::new(0),
-            inflight_hit: AtomicU64::new(0),
-            inflight_wait: AtomicU64::new(0),
             evict_listeners: Mutex::new(LinkedList::default()),
         }
     }
@@ -471,20 +455,18 @@ impl CachedFileShared {
                 Mutex::new(buffer)
             },
             pending_pool: Mutex::new(Vec::new()),
-            inflight_new: AtomicU64::new(0),
-            inflight_hit: AtomicU64::new(0),
-            inflight_wait: AtomicU64::new(0),
             evict_listeners: Mutex::new(LinkedList::default()),
         }
     }
 
     #[inline]
     fn alloc_pending(&self) -> Arc<PendingPage> {
-        if let Some(pending) = self.pending_pool.lock().pop() {
-            pending.reset();
-            pending
+        if let Some(mut guard) = self.pending_pool.try_lock()
+            && let Some(pending_page) = guard.pop()
+        {
+            pending_page
         } else {
-        Arc::new(PendingPage::new_loading())
+            Arc::new(PendingPage::new_loading())
         }
     }
 
@@ -492,7 +474,7 @@ impl CachedFileShared {
     fn recycle_pending(&self, pending: Arc<PendingPage>) {
         // Only recycle when there are no external references.
         if Arc::strong_count(&pending) == 1 {
-            pending.reset();
+            pending.to_loading();
             self.pending_pool.lock().push(pending);
         }
     }
