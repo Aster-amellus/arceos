@@ -6,9 +6,8 @@ use alloc::{
 use core::{
     num::NonZeroUsize,
     ops::Range,
-    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     task::Context,
-    time::Duration,
 };
 
 use axalloc::{UsageKind, global_allocator};
@@ -27,7 +26,8 @@ mod readahead;
 use readahead::RA_MAX_PAGES;
 
 use super::fs::FsContext;
-const LRU_SIZE: usize = 96;
+/// at least max_page * SMP_COUNT * 2
+const LRU_SIZE: usize = 64;
 
 bitflags::bitflags! {
     #[derive(Debug, Clone, Copy)]
@@ -311,29 +311,25 @@ impl Default for OpenOptions {
 const PAGE_SIZE: usize = 4096;
 
 struct PendingPage {
-    state: AtomicU8,
+    state: AtomicBool,
     wq: axtask::WaitQueue,
 }
 
 impl PendingPage {
-    const ERR: u8 = 2;
-    const LOADING: u8 = 0;
-    const OK: u8 = 1;
-
     fn is_loading(&self) -> bool {
-        self.state.load(Ordering::Acquire) == Self::LOADING
+        self.state.load(Ordering::Acquire)
     }
 
     fn new_loading() -> Self {
         Self {
-            state: AtomicU8::new(Self::LOADING),
+            state: AtomicBool::new(true),
             wq: axtask::WaitQueue::new(),
         }
     }
 
     fn new_ok() -> Self {
         Self {
-            state: AtomicU8::new(Self::OK),
+            state: AtomicBool::new(false),
             wq: axtask::WaitQueue::new(),
         }
     }
@@ -341,37 +337,19 @@ impl PendingPage {
     /// reset to loading state
     #[inline]
     fn reset(&self) {
-        self.state.store(Self::LOADING, Ordering::Release);
-    }
-
-    fn reset_ok(&self) {
-        self.state.store(Self::OK, Ordering::Release);
+        self.state.store(true, Ordering::Release);
     }
 
     fn complete_ok(&self) {
-        self.state.store(Self::OK, Ordering::Release);
-        self.wq.notify_all(false);
-    }
-
-    fn complete_err(&self, err: VfsError) {
-        let _ = err;
-        self.state.store(Self::ERR, Ordering::Release);
+        self.state.store(false, Ordering::Release);
         self.wq.notify_all(false);
     }
 
     /// Wait until the page is ready, but don't block forever.
     ///
     /// Returns `Ok(true)` if timed out.
-    fn wait(&self) -> VfsResult<bool> {
-        if self.state.load(Ordering::Acquire) == Self::LOADING {
-            self.wq
-                .wait_until(|| self.state.load(Ordering::Acquire) != Self::LOADING);
-        }
-        match self.state.load(Ordering::Acquire) {
-            Self::OK => Ok(false),
-            Self::ERR => Err(VfsError::InvalidInput),
-            _ => Err(VfsError::InvalidInput),
-        }
+    fn wait(&self) {
+        self.wq.wait_until(|| !self.is_loading());
     }
 }
 
@@ -506,7 +484,7 @@ impl CachedFileShared {
             pending.reset();
             pending
         } else {
-            Arc::new(PendingPage::new_loading())
+        Arc::new(PendingPage::new_loading())
         }
     }
 
@@ -712,7 +690,7 @@ impl CachedFile {
                 // Wait for the requested page to become available (may be filled by this task
                 // or another coalesced in-flight IO).
                 let pending_page = pending.unwrap();
-                pending_page.wait()?;
+                pending_page.wait();
                 let mut guard = self.shared.page_cache.lock();
                 let page = guard
                     .get_mut(&pn)
@@ -724,7 +702,7 @@ impl CachedFile {
                 )?;
             }
 
-            if async_prefetch_info.is_some() {
+            if async_prefetch_info.is_some() && req_size <= RA_MAX_PAGES {
                 // trigger async readahead
                 let (start_pn, size, pg_readahead_offset) = async_prefetch_info.unwrap();
                 let shared = self.shared.clone();

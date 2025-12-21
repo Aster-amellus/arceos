@@ -250,12 +250,13 @@ pub fn io_submit(
                         "Readahead eviction encountered pending page at pn={evict_pn}, skipping \
                          eviction, and this should never happened in pure sequential readahead."
                     );
+                } else {
+                    // Cache is full: evict a non-pending page. Pending pages must not be evicted,
+                    // otherwise waiters may observe missing pages / incorrect data.
+                    drop(caches);
+                    cache_shared.evict_cache(file, evict_pn, &mut evict_page)?;
+                    caches = cache_shared.page_cache.lock();
                 }
-                // Cache is full: evict a non-pending page. Pending pages must not be evicted,
-                // otherwise waiters may observe missing pages / incorrect data.
-                drop(caches);
-                cache_shared.evict_cache(file, evict_pn, &mut evict_page)?;
-                caches = cache_shared.page_cache.lock();
             }
 
             let pending = cache_shared.alloc_pending();
@@ -275,6 +276,7 @@ pub fn io_submit(
         return Ok(());
     }
 
+    // axtask::yield_now();
     let first_pn = owned.first().unwrap().0;
     let last_pn = owned.last().unwrap().0;
     let span_pages = (last_pn - first_pn + 1) as usize;
@@ -317,7 +319,7 @@ pub fn io_submit(
     // 3) Hybrid strategy: prefer shared buffer; under contention, allocate a bounded
     // private buffer to avoid serializing foreground reads with background prefetch.
     unsafe {
-        let res = if let Some(mut guard) = cache_shared.bounce_buffer.try_lock() {
+        if let Some(mut guard) = cache_shared.bounce_buffer.try_lock() {
             // Fast path: reuse shared buffer (no allocation).
             let bounce_buffer = guard
                 .as_mut_slice()
@@ -340,27 +342,12 @@ pub fn io_submit(
                 .as_mut_slice()
                 .get_unchecked_mut(0..span_pages * PAGE_SIZE);
             io_worker(bounce_buffer)
-        };
+        }?;
 
-        // Complete in-flight entries.
-        match res {
-            Ok(()) => {
-                for (_pn, pending) in owned {
-                    pending.complete_ok();
-                    cache_shared.recycle_pending(pending);
-                }
-                Ok(())
-            }
-            Err(err) => {
-                // Remove placeholders so future reads can retry.
-                let mut caches = cache_shared.page_cache.lock();
-                for (pn, pending) in owned {
-                    let _ = caches.pop(&pn);
-                    pending.complete_err(VfsError::InvalidInput);
-                    cache_shared.recycle_pending(pending);
-                }
-                Err(err)
-            }
+        for (_, pending) in owned {
+            pending.complete_ok();
+            cache_shared.recycle_pending(pending);
         }
+        Ok(())
     }
 }
