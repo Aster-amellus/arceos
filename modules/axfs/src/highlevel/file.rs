@@ -27,7 +27,7 @@ use readahead::RA_MAX_PAGES;
 
 use super::fs::FsContext;
 /// at least max_page * SMP_COUNT * 2
-const LRU_SIZE: usize = 64;
+const LRU_SIZE: usize = 256;
 
 bitflags::bitflags! {
     #[derive(Debug, Clone, Copy)]

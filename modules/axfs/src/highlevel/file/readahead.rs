@@ -253,9 +253,9 @@ pub fn io_submit(
                 } else {
                     // Cache is full: evict a non-pending page. Pending pages must not be evicted,
                     // otherwise waiters may observe missing pages / incorrect data.
-                    drop(caches);
+                    // drop(caches);
                     cache_shared.evict_cache(file, evict_pn, &mut evict_page)?;
-                    caches = cache_shared.page_cache.lock();
+                    // caches = cache_shared.page_cache.lock();
                 }
             }
 
