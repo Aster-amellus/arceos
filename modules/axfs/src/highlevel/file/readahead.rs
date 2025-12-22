@@ -168,7 +168,9 @@ impl Readahead for CachedFile {
         pn: u32,
     ) -> Option<(&'a mut PageCache, Option<(u32, u32, u32)>)> {
         caches.get_mut(&pn).map(|cache| {
+            return (cache, None);
             // cache hit
+            // TODO: currently, introduce readahead seems dragging down the performance
             let mut new_pg_pn = None;
             if cache.pg_readahead {
                 // find PG_readahead flag, clear the flag and prepare for async prefetch
