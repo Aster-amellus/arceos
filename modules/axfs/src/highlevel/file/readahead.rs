@@ -26,17 +26,6 @@ const SMALL_REQ_MIN_RA_PAGES: u32 = 16;
 /// ramp up factor for subsequent readahead
 const RAMP_UP_SCALE: u32 = 2;
 
-/// Threshold in pages (16KB = 4 * 4KB pages). For requests no larger than this,
-/// if the shared bounce buffer is contended, fall back to a private allocation
-/// to minimize tail latency.
-const PRIVATE_ALLOC_THRESHOLD: u32 = 4;
-
-/// Upper bound for private bounce buffer allocation under contention.
-///
-/// This is set to the default readahead window size, so the worst-case private
-/// allocation is bounded (e.g. 32 pages = 128KB).
-const PRIVATE_ALLOC_ON_CONTEND_MAX_PAGES: usize = RA_MAX_PAGES as usize;
-
 pub struct ReadaheadState {
     pub start_pn: u32,
     pub size: u32,
@@ -75,7 +64,7 @@ impl ReadaheadState {
             self.start_pn = trigger_pn;
             self.size = self.max_pages;
             self.async_size = self.max_pages - 1; // set the next page as PG_readahead to launch async readahead immediately
-            Some((trigger_pn, self.max_pages, self.get_trigger_offset()))
+            Some((trigger_pn, self.max_pages, self.pg_readahead()))
         } else if trigger_pn == self.prev_pn + 1 || trigger_pn == self.prev_pn // sequential access, even though the PG_readahead flag was missed
             || trigger_pn == 0
         // first access
@@ -93,7 +82,7 @@ impl ReadaheadState {
             } else {
                 self.async_size = new_size - req_size;
             }
-            Some((trigger_pn, new_size, self.get_trigger_offset()))
+            Some((trigger_pn, new_size, self.pg_readahead()))
         }
         // else if trigger_pn >= self.start_pn && trigger_pn < self.start_pn + self.size {
         //     // TODO: add thrashing detection here
@@ -122,7 +111,7 @@ impl ReadaheadState {
 
     /// get PG_readahead offset for async prefetch
     /// formula: start + size - async_size
-    pub const fn get_trigger_offset(&self) -> u32 {
+    pub const fn pg_readahead(&self) -> u32 {
         if self.size == 0 || self.async_size == 0 {
             return u32::MAX;
         }
@@ -174,20 +163,19 @@ impl Readahead for CachedFile {
         pn: u32,
     ) -> Option<(&'a mut PageCache, Option<(u32, u32, u32)>)> {
         caches.get_mut(&pn).map(|cache| {
-            return (cache, None);
             // cache hit
             // TODO: currently, introduce readahead seems dragging down the performance
-            let mut new_pg_pn = None;
+            let mut new_window = None;
             if cache.pg_readahead {
                 // find PG_readahead flag, clear the flag and prepare for async prefetch
                 cache.pg_readahead = false;
                 let mut ra = self.ra_state.lock();
                 if ra.size > 0 {
                     ra.update_window_for_async();
-                    new_pg_pn = Some((ra.start_pn, ra.size, ra.get_trigger_offset()));
+                    new_window = Some((ra.start_pn, ra.size, ra.pg_readahead()));
                 }
             }
-            (cache, new_pg_pn)
+            (cache, new_window)
         })
     }
 
@@ -344,7 +332,7 @@ pub fn io_submit(
 ) -> VfsResult<()> {
     // 1) Insert pending placeholders into the page cache.
     // Only pages inserted into `owned` will be filled by this call.
-    let mut owned: Vec<(u32, Arc<PendingPage>)> = Vec::new();
+    let mut owned: Vec<(u32, Arc<PendingPage>)> = Vec::with_capacity(size as usize);
     {
         let mut caches = cache_shared.page_cache.lock();
         if in_memory {
@@ -383,19 +371,13 @@ pub fn io_submit(
 
             if caches.len() == caches.cap().get()
                 && let Some((evict_pn, mut evict_page)) = caches.pop_lru()
+                && evict_page.pending.is_none()
             {
-                if evict_page.pending.is_some() {
-                    warn!(
-                        "Readahead eviction encountered pending page at pn={evict_pn}, skipping \
-                         eviction, and this should never happened in pure sequential readahead."
-                    );
-                } else {
-                    // Cache is full: evict a non-pending page. Pending pages must not be evicted,
-                    // otherwise waiters may observe missing pages / incorrect data.
-                    // drop(caches);
-                    cache_shared.evict_cache(file, evict_pn, &mut evict_page)?;
-                    // caches = cache_shared.page_cache.lock();
-                }
+                // Cache is full: evict a non-pending page. Pending pages must not be evicted,
+                // otherwise waiters may observe missing pages / incorrect data.
+                // drop(caches);
+                cache_shared.evict_cache(file, evict_pn, &mut evict_page)?;
+                // caches = cache_shared.page_cache.lock();
             }
 
             let pending = cache_shared.alloc_pending();
@@ -462,31 +444,19 @@ pub fn io_submit(
                 .as_mut_slice()
                 .get_unchecked_mut(0..span_pages * PAGE_SIZE);
             io_worker(bounce_buffer)
-        } else if span_pages <= PRIVATE_ALLOC_THRESHOLD as usize {
-            // Small request: allocate private buffer to avoid queuing/yield overhead.
-            let mut bounce_buffer = Vec::with_capacity(span_pages * PAGE_SIZE);
-            bounce_buffer.set_len(span_pages * PAGE_SIZE);
-            io_worker(bounce_buffer.as_mut_slice())
-        } else if span_pages <= PRIVATE_ALLOC_ON_CONTEND_MAX_PAGES {
+        } else {
             // Contended: keep memory bounded but avoid blocking behind other IO.
             let mut bounce_buffer = Vec::with_capacity(span_pages * PAGE_SIZE);
             bounce_buffer.set_len(span_pages * PAGE_SIZE);
             io_worker(bounce_buffer.as_mut_slice())
-        } else {
-            // Large request: wait for the shared buffer to avoid large allocations.
-            let mut guard = cache_shared.bounce_buffer.lock();
-            let bounce_buffer = guard
-                .as_mut_slice()
-                .get_unchecked_mut(0..span_pages * PAGE_SIZE);
-            io_worker(bounce_buffer)
-        }?;
-
-        for (_, pending) in owned {
-            pending.complete_ok();
-            cache_shared.recycle_pending(pending);
         }
-        Ok(())
+    }?;
+
+    for (_, pending) in owned {
+        pending.complete_ok();
+        cache_shared.recycle_pending(pending);
     }
+    Ok(())
 }
 
 pub(super) struct PendingPage {
