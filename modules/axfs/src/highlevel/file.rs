@@ -3,12 +3,16 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use core::{num::NonZeroUsize, ops::Range, task::Context};
+use core::{
+    num::NonZeroUsize,
+    ops::Range,
+    sync::atomic::{AtomicU8, Ordering},
+    task::Context,
+};
 
 use axalloc::{UsageKind, global_allocator};
 use axfs_ng_vfs::{
-    path::Path, FileNode, Location, NodeFlags, NodePermission, NodeType, VfsError, VfsResult,
+    FileNode, Location, NodeFlags, NodePermission, NodeType, VfsError, VfsResult, path::Path,
 };
 use axhal::mem::{PhysAddr, VirtAddr, virt_to_phys};
 use axio::{Buf, BufMut, SeekFrom};
@@ -17,10 +21,16 @@ use intrusive_collections::{LinkedList, LinkedListAtomicLink, intrusive_adapter}
 use lru::LruCache;
 use spin::{Mutex, RwLock};
 
+#[cfg(feature = "readahead")]
 mod readahead;
+#[cfg(feature = "readahead")]
+use readahead::{RA_MAX_PAGES, Readahead};
+
+#[cfg(feature = "readahead")]
+use crate::highlevel::file::readahead::PendingPage;
 
 use super::fs::FsContext;
-use readahead::RA_MAX_PAGES;
+/// at least max_page * SMP_COUNT * 2
 const LRU_SIZE: usize = 64;
 
 bitflags::bitflags! {
@@ -304,68 +314,17 @@ impl Default for OpenOptions {
 
 const PAGE_SIZE: usize = 4096;
 
-struct PendingPage {
-    state: AtomicU8,
-    wq: axtask::WaitQueue,
-}
 
-impl PendingPage {
-    const LOADING: u8 = 0;
-    const OK: u8 = 1;
-    const ERR: u8 = 2;
 
-    fn new() -> Self {
-        Self {
-            state: AtomicU8::new(Self::LOADING),
-            wq: axtask::WaitQueue::new(),
-        }
-    }
-
-    #[inline]
-    fn reset(&self) {
-        self.state.store(Self::LOADING, Ordering::Release);
-    }
-
-    fn complete_ok(&self) {
-        self.state.store(Self::OK, Ordering::Release);
-        self.wq.notify_all(false);
-    }
-
-    fn complete_err(&self, err: VfsError) {
-        let _ = err;
-        self.state.store(Self::ERR, Ordering::Release);
-        self.wq.notify_all(false);
-    }
-
-    fn wait(&self) -> VfsResult<()> {
-        if self.state.load(Ordering::Acquire) == Self::LOADING {
-            self.wq
-                .wait_until(|| self.state.load(Ordering::Acquire) != Self::LOADING);
-        }
-        match self.state.load(Ordering::Acquire) {
-            Self::OK => Ok(()),
-            Self::ERR => Err(VfsError::InvalidInput),
-            _ => Err(VfsError::InvalidInput),
-        }
-    }
-}
+// const PENDING_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub struct PageCache {
     addr: VirtAddr,
     dirty: bool,
+    #[cfg(feature = "readahead")]
     pg_readahead: bool,
+    #[cfg(feature = "readahead")]
     pending: Option<Arc<PendingPage>>,
-}
-
-impl core::fmt::Debug for PageCache {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PageCache")
-            .field("addr", &self.addr)
-            .field("dirty", &self.dirty)
-            .field("pg_readahead", &self.pg_readahead)
-            .field("pending", &self.pending.is_some())
-            .finish()
-    }
 }
 
 impl PageCache {
@@ -378,24 +337,26 @@ impl PageCache {
         Ok(Self {
             addr: addr.into(),
             dirty: false,
+            #[cfg(feature = "readahead")]
             pg_readahead: false,
+            #[cfg(feature = "readahead")]
             pending: None,
         })
     }
 
-    #[inline]
-    fn set_pending(&mut self, pending: Arc<PendingPage>) {
-        self.pending = Some(pending);
-    }
-
-    #[inline]
-    fn clear_pending(&mut self) {
-        self.pending = None;
-    }
-
-    #[inline]
-    fn pending(&self) -> Option<&Arc<PendingPage>> {
-        self.pending.as_ref()
+    #[cfg(feature = "readahead")]
+    fn new_pending(pending: Arc<PendingPage>) -> VfsResult<Self> {
+        let addr = global_allocator()
+            .alloc_pages(1, PAGE_SIZE, UsageKind::PageCache)
+            .inspect_err(|err| {
+                warn!("Failed to allocate page cache: {:?}", err);
+            })?;
+        Ok(Self {
+            addr: addr.into(),
+            dirty: false,
+            pg_readahead: false,
+            pending: Some(pending),
+        })
     }
 
     pub fn paddr(&self) -> PhysAddr {
@@ -429,18 +390,18 @@ intrusive_adapter!(EvictListenerAdapter = Box<EvictListener>: EvictListener { li
 
 struct CachedFileShared {
     page_cache: Mutex<LruCache<u32, PageCache>>,
+    #[cfg(feature = "readahead")]
     bounce_buffer: Mutex<Vec<u8>>,
+    #[cfg(feature = "readahead")]
     pending_pool: Mutex<Vec<Arc<PendingPage>>>,
-    inflight_new: AtomicU64,
-    inflight_hit: AtomicU64,
-    inflight_wait: AtomicU64,
     evict_listeners: Mutex<LinkedList<EvictListenerAdapter>>,
 }
 
 impl CachedFileShared {
-    pub fn new(lru_size: usize, bounce_buf_size: usize) -> Self {
+    pub fn new(lru_size: usize, #[cfg(feature = "readahead")] bounce_buf_size: usize) -> Self {
         Self {
             page_cache: Mutex::new(LruCache::new(NonZeroUsize::new(lru_size).unwrap())),
+            #[cfg(feature = "readahead")]
             bounce_buffer: {
                 let mut buffer = Vec::with_capacity(PAGE_SIZE * bounce_buf_size);
                 unsafe {
@@ -448,17 +409,16 @@ impl CachedFileShared {
                 }
                 Mutex::new(buffer)
             },
+            #[cfg(feature = "readahead")]
             pending_pool: Mutex::new(Vec::new()),
-            inflight_new: AtomicU64::new(0),
-            inflight_hit: AtomicU64::new(0),
-            inflight_wait: AtomicU64::new(0),
             evict_listeners: Mutex::new(LinkedList::default()),
         }
     }
 
-    pub fn new_unbounded(bounce_buf_size: usize) -> Self {
+    pub fn new_unbounded(#[cfg(feature = "readahead")] bounce_buf_size: usize) -> Self {
         Self {
             page_cache: Mutex::new(LruCache::unbounded()),
+            #[cfg(feature = "readahead")]
             bounce_buffer: {
                 let mut buffer = Vec::with_capacity(PAGE_SIZE * bounce_buf_size);
                 unsafe {
@@ -466,29 +426,31 @@ impl CachedFileShared {
                 }
                 Mutex::new(buffer)
             },
+            #[cfg(feature = "readahead")]
             pending_pool: Mutex::new(Vec::new()),
-            inflight_new: AtomicU64::new(0),
-            inflight_hit: AtomicU64::new(0),
-            inflight_wait: AtomicU64::new(0),
             evict_listeners: Mutex::new(LinkedList::default()),
         }
     }
 
     #[inline]
+    #[cfg(feature = "readahead")]
     fn alloc_pending(&self) -> Arc<PendingPage> {
-        if let Some(pending) = self.pending_pool.lock().pop() {
-            pending.reset();
-            pending
+        if let Some(mut guard) = self.pending_pool.try_lock()
+            && let Some(pending_page) = guard.pop()
+        {
+            pending_page
         } else {
+            use crate::highlevel::file::readahead::PendingPage;
+
             Arc::new(PendingPage::new())
         }
     }
 
     #[inline]
+    #[cfg(feature = "readahead")]
     fn recycle_pending(&self, pending: Arc<PendingPage>) {
         // Only recycle when there are no external references.
         if Arc::strong_count(&pending) == 1 {
-            pending.reset();
             self.pending_pool.lock().push(pending);
         }
     }
@@ -514,6 +476,7 @@ pub struct CachedFile {
     /// Only one thread can append to the file at a time, while multiple writers are
     /// permitted.
     append_lock: RwLock<()>,
+    #[cfg(feature = "readahead")]
     ra_state: Mutex<readahead::ReadaheadState>,
 }
 
@@ -524,6 +487,7 @@ impl Clone for CachedFile {
             shared: self.shared.clone(),
             in_memory: self.in_memory,
             append_lock: RwLock::new(()),
+            #[cfg(feature = "readahead")]
             ra_state: Mutex::new(readahead::ReadaheadState::new(RA_MAX_PAGES)),
         }
     }
@@ -552,10 +516,21 @@ impl CachedFile {
             shared
         } else {
             let (shared, user_data) = if in_memory {
-                let shared = Arc::new(CachedFileShared::new_unbounded(0));
+                let shared = {
+                    Arc::new(CachedFileShared::new_unbounded(
+                        #[cfg(feature = "readahead")]
+                        0,
+                    ))
+                };
                 (shared.clone(), FileUserData::Strong(shared))
             } else {
-                let shared = Arc::new(CachedFileShared::new(LRU_SIZE, RA_MAX_PAGES as usize));
+                let shared = Arc::new(CachedFileShared::new(
+                    LRU_SIZE,
+                    #[cfg(feature = "readahead")]
+                    {
+                        RA_MAX_PAGES as usize
+                    },
+                ));
                 let user_data = FileUserData::Weak(Arc::downgrade(&shared));
                 (shared, user_data)
             };
@@ -569,6 +544,7 @@ impl CachedFile {
             shared,
             in_memory,
             append_lock: RwLock::new(()),
+            #[cfg(feature = "readahead")]
             ra_state: Mutex::new(readahead::ReadaheadState::new(RA_MAX_PAGES)),
         }
     }
@@ -602,131 +578,6 @@ impl CachedFile {
 
     fn evict_cache(&self, file: &FileNode, pn: u32, page: &mut PageCache) -> VfsResult<()> {
         self.shared.evict_cache(file, pn, page)
-    }
-
-    pub fn try_prefetch(
-        &self,
-        range: Range<u64>,
-        mut write_buffer_callback: impl FnMut(usize, &mut PageCache, Range<usize>) -> VfsResult<usize>,
-    ) -> VfsResult<usize> {
-        let file = self.inner.entry().as_file()?;
-        let mut read_len = 0usize;
-        let start_page = (range.start / PAGE_SIZE as u64) as u32;
-        let end_page = range.end.div_ceil(PAGE_SIZE as u64) as u32;
-        let req_size = end_page - start_page;
-        let skip_async_prefetch = req_size > RA_MAX_PAGES;
-        let mut page_offset = (range.start % PAGE_SIZE as u64) as usize;
-
-        for pn in start_page..end_page {
-            let page_start = pn as u64 * PAGE_SIZE as u64;
-
-            use readahead::Readahead;
-            let mut async_prefetch_info = None;
-            let mut cache_miss = false;
-            {
-                let mut guard = self.shared.page_cache.lock();
-                if let Some((page, async_prefetch)) = self.find_page_from_cache(&mut guard, pn) {
-                    // write to dst immediately
-                    read_len = write_buffer_callback(
-                        read_len,
-                        page,
-                        page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
-                    )?;
-                    if async_prefetch.is_none() {
-                        // cache hit and no async prefetch is needed, just continue
-                        page_offset = 0;
-                        continue;
-                    }
-                    async_prefetch_info = async_prefetch;
-                } else {
-                    cache_miss = true;
-                }
-            }
-
-            if cache_miss {
-                if let Some((start_pn, size, pg_readahead)) = self
-                    .ra_state
-                    .lock()
-                    .update_window_on_cache_miss(pn, req_size)
-                {
-                    // readahead should be triggered
-                    // warn!(
-                    //     "cache miss, sync prefetch pn={} size={} pg_flag={}",
-                    //     start_pn, size, pg_readahead
-                    // );
-                    readahead::io_submit(
-                        &self.shared,
-                        file,
-                        self.in_memory,
-                        start_pn,
-                        size,
-                        pg_readahead,
-                    )?;
-                } else {
-                    // TODO: holding lock relatively shorter
-                    // warn!("random access detacted at pn={}", pn);
-                    readahead::io_submit(&self.shared, file, self.in_memory, pn, 1, u32::MAX)?;
-                };
-
-                // Wait for the requested page to become available (may be filled by this task
-                // or another coalesced in-flight IO).
-                loop {
-                    let mut guard = self.shared.page_cache.lock();
-                    if let Some(page) = guard.get_mut(&pn) {
-                        if let Some(pending) = page.pending().cloned() {
-                            drop(guard);
-                            self.shared
-                                .inflight_wait
-                                .fetch_add(1, Ordering::Relaxed);
-                            pending.wait()?;
-                            continue;
-                        }
-
-                        read_len = write_buffer_callback(
-                            read_len,
-                            page,
-                            page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
-                        )?;
-                        break;
-                    }
-                    return Err(VfsError::InvalidInput);
-                }
-            } else {
-                // trigger async readahead
-                let (start_pn, size, pg_readahead_offset) = async_prefetch_info.unwrap();
-                let shared = self.shared.clone();
-                let file = file.inner().clone();
-                let in_memory = self.in_memory;
-
-                // TODO: currently async prefetch's performance is terrible,
-                // maybe IO device implementation holds a lock?  Or async
-                // io_submit window is misculculated causing too many small
-                // io_submit calls?
-
-                if !skip_async_prefetch {
-                    axtask::spawn(move || {
-                        // error!(
-                        //     "async prefetch launched, pn={} size={} pg_flag={}",
-                        //     start_pn, size, pg_readahead_offset
-                        // );
-                        let _ = readahead::async_prefetch(
-                            shared,
-                            file,
-                            in_memory,
-                            start_pn,
-                            size,
-                            pg_readahead_offset,
-                        );
-                    });
-                    // On single-core / cooperative scheduling, this prevents the background
-                    // prefetch task from being starved (and leaving inflight pages pending).
-                    axtask::yield_now();
-                }
-            }
-            page_offset = 0;
-        }
-        self.ra_state.lock().update_history(end_page - 1);
-        Ok(read_len)
     }
 
     // TODO: keep the lock for too long
@@ -809,20 +660,27 @@ impl CachedFile {
         if end <= offset {
             return Ok(0);
         }
-        self.try_prefetch(offset..end, |read, page, range| {
-            let len = range.end - range.start;
-            dst.write(&page.data()[range.start..range.end])?;
-            Ok(read + len)
-        })
-        // self.with_pages(
-        //     offset..end,
-        //     |_| Ok(0),
-        //     |read, page, range| {
-        //         let len = range.end - range.start;
-        //         dst.write(&page.data()[range.start..range.end])?;
-        //         Ok(read + len)
-        //     },
-        // )
+        #[cfg(feature = "readahead")]
+        {
+            self.with_prefetch(offset..end, |read, page, range| {
+                let len = range.end - range.start;
+                dst.write(&page.data()[range.start..range.end])?;
+                Ok(read + len)
+            })
+        }
+
+        #[cfg(not(feature = "readahead"))]
+        {
+            self.with_pages(
+                offset..end,
+                |_| Ok(0),
+                |read, page, range| {
+                    let len = range.end - range.start;
+                    dst.write(&page.data()[range.start..range.end])?;
+                    Ok(read + len)
+                },
+            )
+        }
     }
 
     fn write_at_locked(&self, buf: &mut impl Buf, offset: u64) -> VfsResult<usize> {

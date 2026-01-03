@@ -8,7 +8,8 @@ license.workspace = true
 homepage.workspace = true
 
 [features]
-default = []
+default = ["readahead"]
+readahead = []
 use-ramdisk = []           # TODO: init ramdisk
 fat = ["dep:fatfs"]
 ext4 = ["dep:lwext4_rust"]
